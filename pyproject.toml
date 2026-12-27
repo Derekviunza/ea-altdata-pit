@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ea-altdata-pit"
+version = "0.1.0"
+description = "Point-in-Time (Bi-Temporal) East African Sovereign Fixed-Income & Public Procurement Alternative-Data Pipeline"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [{name = "Derick Viunza Imbati"}]
+keywords = ["alternative-data", "point-in-time", "east-africa", "kenya", "cbk", "ocds", "data-engineering"]
+dependencies = []
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=14.0.0"]
+
+[project.scripts]
+ea-altdata = "ea_altdata.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

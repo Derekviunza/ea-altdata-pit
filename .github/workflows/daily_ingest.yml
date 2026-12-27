@@ -1,0 +1,45 @@
+name: Daily East Africa PIT Alt-Data Ingestion
+
+on:
+  schedule:
+    # Runs daily at 06:15 UTC (09:15 EAT)
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install optional Parquet support
+        run: pip install pyarrow
+
+      - name: Run unit tests first
+        env:
+          PYTHONPATH: src
+        run: python -m unittest discover -s tests -v
+
+      - name: Run live CBK + Kenya PPIP point-in-time ingestion
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m ea_altdata ingest --mode live --db data/pit_ledger.db --export-dir data/exports --allow-partial
+          python -m ea_altdata summary --db data/pit_ledger.db
+
+      - name: Commit updated PIT ledger & Parquet snapshots
+        run: |
+          git config user.name "ea-altdata-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/
+          git diff --cached --quiet || git commit -m "chore(data): daily PIT snapshot $(date -u +%Y-%m-%d)"
+          git push
