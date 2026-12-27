@@ -7,7 +7,13 @@ import unittest
 from pathlib import Path
 
 from ea_altdata.ledger import PitLedger
-from ea_altdata.sources import fetch_demo_datasets, parse_cbk_tbills_html, parse_ppip_json
+from ea_altdata.sources import (
+    fetch_demo_datasets,
+    fetch_demo_eac_macro,
+    parse_cbk_tbills_html,
+    parse_ppip_json,
+    parse_worldbank_json,
+)
 
 
 class TestEaAltDataPit(unittest.TestCase):
@@ -74,6 +80,36 @@ class TestEaAltDataPit(unittest.TestCase):
         ppip_rows = parse_ppip_json(ppip_payload)
         self.assertEqual(len(ppip_rows), 1)
         self.assertEqual(ppip_rows[0]["procuring_entity"], "Ministry of Health")
+
+    def test_eac_macro_parser_bitemporal_and_error_logging(self) -> None:
+        wb_payload = [
+            {"page": 1, "pages": 1, "total": 1},
+            [
+                {
+                    "indicator": {"id": "FP.CPI.TOTL.ZG", "value": "Inflation, consumer prices (annual %)"},
+                    "country": {"id": "KE", "value": "Kenya"},
+                    "countryiso3code": "KEN",
+                    "date": "2025",
+                    "value": 4.52,
+                }
+            ],
+        ]
+        parsed = parse_worldbank_json(wb_payload)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["country_iso3"], "KEN")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = PitLedger(str(Path(tmp) / "pit.db"))
+            try:
+                demo = fetch_demo_eac_macro()
+                res = ledger.upsert_eac_macro(demo, "demo://wb", "demo")
+                self.assertEqual((res["new"], res["quarantined"]), (2, 1))
+                ledger.record_run_error("ppip_tenders", "live", "SSL cert expired")
+                summary = ledger.summary()
+                self.assertEqual(summary["eac_macro"]["unique_series_points"], 2)
+                self.assertEqual(summary["total_ingestion_runs"], 2)
+            finally:
+                ledger.close()
 
 
 if __name__ == "__main__":

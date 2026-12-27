@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import re
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Tuple
 
-CBK_TBILLS_URL = "https://centralbank.go.ke/treasury-bills-results/"
+CBK_TBILLS_URL = "https://www.centralbank.go.ke/bills-bonds/treasury-bills/"
+CBK_TBILLS_FALLBACK_URL = "https://centralbank.go.ke/treasury-bills-results/"
 PPIP_ACTIVE_TENDERS_URL = "https://tenders.go.ke/api/active-tenders?perpage=50&page=1"
-USER_AGENT = "ea-altdata-pit/0.1 (+https://github.com/Derekviunza/ea-altdata-pit)"
+WORLDBANK_EAC_COUNTRIES = "KEN;TZA;UGA;RWA"
+WORLDBANK_EAC_INDICATORS = (
+    "FP.CPI.TOTL.ZG",     # Inflation, consumer prices (annual %)
+    "NY.GDP.MKTP.KD.ZG",  # GDP growth (annual %)
+    "FR.INR.LEND",        # Lending interest rate (%)
+    "PA.NUS.FCRF",        # Official exchange rate (LCU per US$, period average)
+)
+WORLDBANK_EAC_BASE_URL = "https://api.worldbank.org/v2/country/{countries}/indicator/{indicator}?format=json&per_page=100&mrv=10"
+USER_AGENT = "ea-altdata-pit/0.2 (+https://github.com/Derekviunza/ea-altdata-pit)"
 
 
 def parse_cbk_tbills_html(html: str) -> List[Dict[str, Any]]:
@@ -168,11 +178,90 @@ def fetch_demo_datasets() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     return cbk, ppip
 
 
+def parse_worldbank_json(payload: Any) -> List[Dict[str, Any]]:
+    """Normalize World Bank Open Data API v2 indicator JSON into canonical EAC macro PIT records."""
+    if not isinstance(payload, list) or len(payload) < 2 or not isinstance(payload[1], list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for row in payload[1]:
+        if not isinstance(row, dict):
+            continue
+        val = row.get("value")
+        year = str(row.get("date") or "").strip()
+        iso3 = str(row.get("countryiso3code") or "").strip().upper()
+        country = row.get("country") or {}
+        indicator = row.get("indicator") or {}
+        ind_code = str(indicator.get("id") or "").strip() if isinstance(indicator, dict) else ""
+        ind_name = str(indicator.get("value") or "").strip() if isinstance(indicator, dict) else ""
+        country_name = str(country.get("value") or iso3).strip() if isinstance(country, dict) else iso3
+
+        if not (iso3 and ind_code and year.isdigit()) or val is None:
+            continue
+        out.append(
+            {
+                "as_of_date": f"{year}-12-31",
+                "country_iso3": iso3,
+                "country_name": country_name,
+                "indicator_code": ind_code,
+                "indicator_name": ind_name,
+                "period_year": int(year),
+                "value": round(float(val), 6),
+            }
+        )
+    return out
+
+
+def fetch_demo_eac_macro() -> List[Dict[str, Any]]:
+    """Deterministic demo EAC macro fixture (with 1 invalid row for quarantine proof)."""
+    return [
+        {
+            "as_of_date": "2025-12-31",
+            "country_iso3": "KEN",
+            "country_name": "Kenya",
+            "indicator_code": "FP.CPI.TOTL.ZG",
+            "indicator_name": "Inflation, consumer prices (annual %)",
+            "period_year": 2025,
+            "value": 4.49,
+        },
+        {
+            "as_of_date": "2025-12-31",
+            "country_iso3": "KEN",
+            "country_name": "Kenya",
+            "indicator_code": "PA.NUS.FCRF",
+            "indicator_name": "Official exchange rate (LCU per US$, period average)",
+            "period_year": 2025,
+            "value": 129.35,
+        },
+        {
+            "as_of_date": "2025-12-31",
+            "country_iso3": "KEN",
+            "country_name": "Kenya",
+            "indicator_code": "FP.CPI.TOTL.ZG",
+            "indicator_name": "Corrupt Extreme CPI",
+            "period_year": 2025,
+            "value": 9999.0,
+        },
+    ]
+
+
 def fetch_live_cbk_tbills(timeout: int = 25) -> List[Dict[str, Any]]:
-    req = urllib.request.Request(CBK_TBILLS_URL, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
-    return parse_cbk_tbills_html(html)
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    last_exc: Exception = RuntimeError("No CBK URLs attempted")
+    for url in (CBK_TBILLS_URL, CBK_TBILLS_FALLBACK_URL):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+            )
+            with opener.open(req, timeout=timeout) as resp:
+                html = resp.read().decode("utf-8", errors="replace")
+            rows = parse_cbk_tbills_html(html)
+            if rows:
+                return rows
+            last_exc = RuntimeError(f"Parsed 0 T-Bill rows from {url}")
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 def fetch_live_ppip_tenders(timeout: int = 25) -> List[Dict[str, Any]]:
@@ -183,3 +272,15 @@ def fetch_live_ppip_tenders(timeout: int = 25) -> List[Dict[str, Any]]:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     return parse_ppip_json(payload)
+
+
+def fetch_live_eac_macro(timeout: int = 25) -> List[Dict[str, Any]]:
+    """Fetch official World Bank macro series for Kenya, Tanzania, Uganda & Rwanda (EAC)."""
+    all_rows: List[Dict[str, Any]] = []
+    for indicator in WORLDBANK_EAC_INDICATORS:
+        url = WORLDBANK_EAC_BASE_URL.format(countries=WORLDBANK_EAC_COUNTRIES, indicator=indicator)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        all_rows.extend(parse_worldbank_json(payload))
+    return all_rows

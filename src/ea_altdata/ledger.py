@@ -61,6 +61,22 @@ class PitLedger:
                 PRIMARY KEY (record_key, revision_num)
             );
 
+            CREATE TABLE IF NOT EXISTS pit_eac_macro (
+                record_key TEXT NOT NULL,
+                revision_num INTEGER NOT NULL,
+                as_of_date TEXT NOT NULL,
+                observed_at_utc TEXT NOT NULL,
+                country_iso3 TEXT NOT NULL,
+                country_name TEXT NOT NULL,
+                indicator_code TEXT NOT NULL,
+                indicator_name TEXT NOT NULL,
+                period_year INTEGER NOT NULL,
+                value REAL NOT NULL,
+                source_url TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                PRIMARY KEY (record_key, revision_num)
+            );
+
             CREATE TABLE IF NOT EXISTS validation_quarantine (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 observed_at_utc TEXT NOT NULL,
@@ -231,13 +247,93 @@ class PitLedger:
         self._conn.commit()
         return counts
 
+    def upsert_eac_macro(
+        self, records: List[Dict[str, Any]], source_url: str, mode: str, observed_at: Optional[str] = None
+    ) -> Dict[str, int]:
+        obs = observed_at or datetime.now(timezone.utc).isoformat()
+        counts = {"new": 0, "revisions": 0, "skipped": 0, "quarantined": 0}
+        cur = self._conn.cursor()
+
+        for rec in records:
+            err = validate_eac_macro_record(rec)
+            if err:
+                cur.execute(
+                    "INSERT INTO validation_quarantine (observed_at_utc, dataset, reason, raw_json) VALUES (?, ?, ?, ?)",
+                    (obs, "eac_macro", err, json.dumps(rec, ensure_ascii=False)),
+                )
+                counts["quarantined"] += 1
+                continue
+
+            key = f"{rec['country_iso3']}::{rec['indicator_code']}::{rec['period_year']}"
+            payload_hash = compute_sha256(rec)
+            prev = self._latest_state("pit_eac_macro", key)
+            if prev and prev[1] == payload_hash:
+                counts["skipped"] += 1
+                continue
+            rev = (prev[0] + 1) if prev else 1
+            if prev:
+                counts["revisions"] += 1
+            else:
+                counts["new"] += 1
+
+            cur.execute(
+                """
+                INSERT INTO pit_eac_macro (
+                    record_key, revision_num, as_of_date, observed_at_utc,
+                    country_iso3, country_name, indicator_code, indicator_name,
+                    period_year, value, source_url, payload_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key,
+                    rev,
+                    rec["as_of_date"],
+                    obs,
+                    str(rec["country_iso3"]).upper(),
+                    str(rec["country_name"]),
+                    str(rec["indicator_code"]),
+                    str(rec["indicator_name"]),
+                    int(rec["period_year"]),
+                    float(rec["value"]),
+                    source_url,
+                    payload_hash,
+                ),
+            )
+
+        cur.execute(
+            """
+            INSERT INTO ingestion_runs (
+                started_at_utc, mode, dataset, inserted_new, inserted_revisions,
+                unchanged_skipped, quarantined, status, error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (obs, mode, "eac_macro", counts["new"], counts["revisions"], counts["skipped"], counts["quarantined"], "OK", None),
+        )
+        self._conn.commit()
+        return counts
+
+    def record_run_error(
+        self, dataset: str, mode: str, error_message: str, observed_at: Optional[str] = None
+    ) -> None:
+        obs = observed_at or datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO ingestion_runs (
+                started_at_utc, mode, dataset, inserted_new, inserted_revisions,
+                unchanged_skipped, quarantined, status, error_message
+            ) VALUES (?, ?, ?, 0, 0, 0, 0, 'ERROR', ?)
+            """,
+            (obs, mode, dataset, error_message[:500]),
+        )
+        self._conn.commit()
+
     def export_snapshots(self, export_dir: str) -> List[str]:
         """Export PIT tables as Parquet (if pyarrow installed) plus JSONL for universal consumption."""
         out_dir = Path(export_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         written: List[str] = []
 
-        for tbl in ("pit_cbk_tbills", "pit_ppip_tenders"):
+        for tbl in ("pit_cbk_tbills", "pit_ppip_tenders", "pit_eac_macro"):
             cur = self._conn.execute(f"SELECT * FROM {tbl} ORDER BY as_of_date, record_key, revision_num")
             cols = [d[0] for d in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -261,17 +357,30 @@ class PitLedger:
             except Exception:
                 pass
 
+        # Export ingestion run audit log for transparent daily health tracking
+        cur = self._conn.execute("SELECT * FROM ingestion_runs ORDER BY run_id")
+        run_cols = [d[0] for d in cur.description]
+        run_rows = [dict(zip(run_cols, r)) for r in cur.fetchall()]
+        runs_path = out_dir / "ingestion_runs.jsonl"
+        runs_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in run_rows) + ("\n" if run_rows else ""),
+            encoding="utf-8",
+        )
+        written.append(str(runs_path))
+
         return written
 
     def summary(self) -> Dict[str, Any]:
         cbk_rows = self._conn.execute("SELECT COUNT(*), COUNT(DISTINCT record_key) FROM pit_cbk_tbills").fetchone()
         ppip_rows = self._conn.execute("SELECT COUNT(*), COUNT(DISTINCT record_key) FROM pit_ppip_tenders").fetchone()
+        eac_rows = self._conn.execute("SELECT COUNT(*), COUNT(DISTINCT record_key) FROM pit_eac_macro").fetchone()
         quarantine = self._conn.execute("SELECT COUNT(*) FROM validation_quarantine").fetchone()[0]
         runs = self._conn.execute("SELECT COUNT(*) FROM ingestion_runs").fetchone()[0]
         return {
             "db_path": str(self.db_path),
             "cbk_tbills": {"total_pit_rows": cbk_rows[0], "unique_issues": cbk_rows[1]},
             "ppip_tenders": {"total_pit_rows": ppip_rows[0], "unique_tenders": ppip_rows[1]},
+            "eac_macro": {"total_pit_rows": eac_rows[0], "unique_series_points": eac_rows[1]},
             "quarantined_rows": quarantine,
             "total_ingestion_runs": runs,
         }
@@ -299,4 +408,18 @@ def validate_ppip_record(rec: Dict[str, Any]) -> Optional[str]:
     val = rec.get("estimated_value_kes")
     if val is not None and float(val) < 0:
         return f"negative_estimated_value_kes:{val}"
+    return None
+
+
+def validate_eac_macro_record(rec: Dict[str, Any]) -> Optional[str]:
+    if not rec.get("country_iso3") or not rec.get("indicator_code") or not rec.get("period_year") or rec.get("value") is None:
+        return "missing_required_eac_macro_fields"
+    val = float(rec["value"])
+    code = str(rec["indicator_code"])
+    if code == "FP.CPI.TOTL.ZG" and not (-25.0 <= val <= 200.0):
+        return f"cpi_out_of_bounds:{val}"
+    if code == "NY.GDP.MKTP.KD.ZG" and not (-40.0 <= val <= 40.0):
+        return f"gdp_growth_out_of_bounds:{val}"
+    if code == "PA.NUS.FCRF" and val <= 0:
+        return f"non_positive_fx_rate:{val}"
     return None
